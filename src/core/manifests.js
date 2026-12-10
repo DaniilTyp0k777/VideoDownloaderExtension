@@ -1,15 +1,38 @@
 import { absoluteUrl } from './media.js';
 
+function parseAttributes(value) {
+  return Object.fromEntries([...value.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi)].map(match => [match[1].toUpperCase(), match[2].replace(/^"|"$/g, '')]));
+}
+
 export function parseM3U8(text, baseUrl) {
-  const lines = text.split(/\r?\n/).map(x => x.trim()).filter(Boolean), variants = [], segments = [];
+  const lines = text.split(/\r?\n/).map(line => line.trim()), variants = [], segments = [], audioTracks = [];
+  let duration = 0, pendingDuration = null, isMaster = false;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].startsWith('#EXT-X-STREAM-INF:')) {
-      const attrs = Object.fromEntries([...lines[i].slice(18).matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)].map(m => [m[1], m[2].replace(/^"|"$/g, '')]));
-      const uri = lines[i + 1] && !lines[i + 1].startsWith('#') ? lines[i + 1] : null;
-      if (uri) variants.push({ url: absoluteUrl(uri, baseUrl), bandwidth: Number(attrs.BANDWIDTH) || 0, width: Number((attrs.RESOLUTION || 'x0').split('x')[0]) || 0, height: Number((attrs.RESOLUTION || '0x0').split('x')[1]) || 0, codecs: attrs.CODECS || '', audio: attrs.AUDIO || null });
-    } else if (!lines[i].startsWith('#') && !lines[i - 1]?.startsWith('#EXT-X-STREAM-INF:')) segments.push(absoluteUrl(lines[i], baseUrl));
+    const line = lines[i];
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      isMaster = true;
+      const attrs = parseAttributes(line.slice('#EXT-X-STREAM-INF:'.length));
+      const uri = lines.slice(i + 1).find(next => next && !next.startsWith('#'));
+      if (uri) {
+        const resolution = (attrs.RESOLUTION || '').match(/^(\d+)x(\d+)$/i);
+        variants.push({ url: absoluteUrl(uri, baseUrl), bandwidth: Number(attrs.BANDWIDTH) || 0, averageBandwidth: Number(attrs['AVERAGE-BANDWIDTH']) || 0, width: Number(resolution?.[1]) || 0, height: Number(resolution?.[2]) || 0, codecs: attrs.CODECS || '', audio: attrs.AUDIO || null, name: attrs.NAME || '' });
+      }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      const attrs = parseAttributes(line.slice('#EXT-X-MEDIA:'.length));
+      if (attrs.URI) audioTracks.push({ type: attrs.TYPE || '', group: attrs['GROUP-ID'] || '', name: attrs.NAME || '', language: attrs.LANGUAGE || '', url: absoluteUrl(attrs.URI, baseUrl), default: attrs.DEFAULT === 'YES' });
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) { pendingDuration = Number.parseFloat(line.slice('#EXTINF:'.length).split(',')[0]); continue; }
+    if (!line.startsWith('#')) {
+      const uri = absoluteUrl(line, baseUrl);
+      if (uri && !isMaster) { segments.push(uri); if (Number.isFinite(pendingDuration)) duration += pendingDuration; }
+      pendingDuration = null;
+    }
   }
-  return { variants, segments, live: !text.includes('#EXT-X-ENDLIST') };
+  return { type: isMaster ? 'master' : 'media', variants, audioTracks, segments, duration, segmentCount: segments.length, live: !text.includes('#EXT-X-ENDLIST') };
 }
 
 function xmlAttrs(source) { return Object.fromEntries([...source.matchAll(/([A-Za-z][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map(m => [m[1], m[2] ?? m[3] ?? ''])); }
